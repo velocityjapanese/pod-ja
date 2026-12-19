@@ -1,0 +1,31 @@
+{
+ "brand": "VELOCITY JAPANESE",
+ "language": "Japanese",
+ "native_label": "JAPANESE",
+ "level": "A2",
+ "speaking": "hanashite imasu",
+ "listening": "kiite imasu",
+ "host1": "HANA",
+ "host2": "KENJI",
+ "site": "velocityjapanese.com",
+ "accent": [
+  255,
+  170,
+  190
+ ],
+ "accent2": [
+  225,
+  60,
+  90
+ ],
+ "text_keys": [
+  "japanese",
+  "target"
+ ],
+ "translit_key": "romaji",
+ "script_font": "NotoSansJP-Bold.ttf",
+ "shape": false,
+ "rtl": false,
+ "spaced": false,
+ "lang_tag": "ja"
+}

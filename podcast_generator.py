@@ -822,7 +822,29 @@ def draw_english_translation(draw, text, center_y, font, max_w=1350, line_height
         ink_max = start_y + total_h
     return ink_min_top, ink_max
 
-def create_frame(turn, output_path, frame_num=0, preserve_highlights=False):
+def create_frame(turn, output_path, frame_num=0, *args, word_step=0, tokens=None, **kwargs):
+    """Studio frame (podcast_visuals); falls back to the legacy flat layout."""
+    try:
+        import podcast_visuals as _pv
+        _eng = re.sub(r'\*\*(.*?)\*\*', r'\1', turn.get("english", "") or "").strip()
+        for _fn in ("clean_english", "sanitize_english"):
+            if _fn in globals():
+                try:
+                    _eng = globals()[_fn](turn.get("english", "")) or _eng
+                except Exception:
+                    pass
+                break
+        img = _pv.render_frame(turn, frame_num if isinstance(frame_num, int) else 0, word_step, _eng,
+                               tokens=tokens, cur=(word_step if tokens else None))
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        img.save(output_path)
+        return
+    except Exception as e:
+        print(f"  studio frame failed ({e}); using legacy layout", flush=True)
+    return _legacy_create_frame(turn, output_path, frame_num)
+
+
+def _legacy_create_frame(turn, output_path, frame_num=0, preserve_highlights=False):
     img = Image.new('RGB', (VIDEO_WIDTH, VIDEO_HEIGHT), DARK_BG)
     draw = ImageDraw.Draw(img)
 
@@ -1611,7 +1633,7 @@ async def generate_audio(turns, target_dir=None):
         alt_voice = HOST2_VOICE if primary_voice == HOST1_VOICE else HOST1_VOICE
         alt_pitch = "+30Hz" if primary_voice == HOST1_VOICE else "-20Hz"
         filename = audio_dir / f"audio_{i:03d}.mp3"
-        spoken_text = _tts_clean(turn.get("target"))
+        spoken_text = _tts_clean(turn.get("target") or turn.get("japanese"))
         word_boundaries = []
         engine = "edge"
         voice = primary_voice
@@ -1866,7 +1888,7 @@ def render_karaoke_preview(turns, audio_files, out_dir, max_turns=3):
             step_turn = dict(turn)
             step_turn["japanese"] = marked
             img = prev_dir / f"t{ti:02d}_w{k:03d}.png"
-            create_frame(step_turn, str(img), ti, preserve_highlights=True)
+            create_frame(step_turn, str(img), ti, word_step=k, tokens=tokens)
             part = prev_dir / f"t{ti:02d}_w{k:03d}.mp4"
             subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", str(img),
                             "-vf", f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={FPS}",
@@ -1893,6 +1915,64 @@ def render_karaoke_preview(turns, audio_files, out_dir, max_turns=3):
     return preview
 
 
+def _segment_filter(fade_start, tracks, vpre=None):
+    """Lip-synced hosts + live waveform over the base frames, audio fade-out."""
+    import podcast_visuals as _pv
+    x0, y0, x1, y1 = _pv.WAVE_BOX
+    col = "0x%02X%02X%02X" % tuple(_pv.LANG["accent"])
+    f = f"[0:v]{vpre}[bg0];" if vpre else "[0:v]null[bg0];"
+    last = "bg0"
+    for k, (_clip, hx, hy) in enumerate(tracks):
+        f += (f"[{2 + k}:v]format=rgba[h{k}];"
+              f"[{last}][h{k}]overlay={hx}:{hy}:eof_action=repeat[bg{k + 1}];")
+        last = f"bg{k + 1}"
+    return (f + f"[1:a]afade=t=out:st={fade_start:.2f}:d=0.3,asplit[a][aw];"
+            f"[aw]showwaves=s={x1 - x0}x{y1 - y0}:mode=cline:scale=sqrt:rate={FPS}:colors={col},format=rgba[w];"
+            f"[{last}][w]overlay={x0}:{y0}:shortest=1,format=yuv420p[v]")
+
+
+def _host_tracks(turn, audio, video_dir, i):
+    """Lip-synced alpha clips for both hosts (empty list if disabled/failed)."""
+    try:
+        import podcast_visuals as _pv
+        import podcast_lipsync as _ls
+        if _pv.HOST_STYLE == "toon":
+            import podcast_toon as _ls
+        if not _pv.ANIMATED_HOSTS:
+            return []
+        spk = turn.get("speaker", "Host1")
+        cache = Path(video_dir) / "_hosts"
+        cache.mkdir(parents=True, exist_ok=True)
+        tracks = []
+        for h in ("Host1", "Host2"):
+            active = h == spk
+            size = _pv.SIZE_ACTIVE if active else _pv.SIZE_IDLE
+            out = cache / f"t{i:04d}_{h}.mov"
+            _ls.render_track(h, active, audio["path"], audio["duration"], audio.get("word_boundaries", []),
+                             FPS, size, out, seed=i)
+            cx, cy = _pv.HOST_POS[h]
+            tracks.append((out, cx - size // 2, cy - size // 2))
+        return tracks
+    except Exception as e:
+        print(f"  host animation warn (turn {i}): {e}", flush=True)
+        return []
+
+
+def _track_inputs(tracks):
+    args = []
+    for clip, _x, _y in tracks:
+        args += ["-i", str(clip)]
+    return args
+
+
+def _cleanup_tracks(tracks):
+    for clip, _x, _y in tracks:
+        try:
+            Path(clip).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def _render_turn_segment(turn, audio, video_dir, i):
     """One video segment per turn with burnt-in per-word karaoke highlight."""
     video_dir = Path(video_dir)
@@ -1910,19 +1990,22 @@ def _render_turn_segment(turn, audio, video_dir, i):
             step_turn = dict(turn)
             step_turn["japanese"] = marked
             img = video_dir / f"f_{i:04d}_w{k:03d}.png"
-            create_frame(step_turn, str(img), i, preserve_highlights=True)
+            create_frame(step_turn, str(img), i, word_step=k, tokens=tokens)
             parts.append((img, steps[k]))
     if len(parts) == 1:
         img, dur = parts[0]
         clip = video_dir / f"c_{i:04d}.mp4"
         fade_start = max(0.0, dur - 0.3)
+        tracks = _host_tracks(turn, audio, video_dir, i)
         subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", str(img), "-i", audio["path"],
-            "-vf", f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={FPS}",
+            *_track_inputs(tracks),
+            "-filter_complex", _segment_filter(fade_start, tracks, f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={FPS}"),
+            "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-c:a", "aac", "-b:a", "128k",
             "-pix_fmt", "yuv420p", "-preset", "veryfast",
-            "-t", str(dur), "-af", f"afade=t=out:st={fade_start:.2f}:d=0.3",
-            str(clip)
+            "-t", str(dur), str(clip)
         ], check=True, capture_output=True)
+        _cleanup_tracks(tracks)
         return clip
     word_clips = []
     for j, (img, d) in enumerate(parts):
@@ -1938,11 +2021,13 @@ def _render_turn_segment(turn, audio, video_dir, i):
             f.write(f"file '{p.resolve().as_posix()}'\n")
     clip = video_dir / f"c_{i:04d}.mp4"
     fade_start = max(0.0, audio["duration"] - 0.3)
+    tracks = _host_tracks(turn, audio, video_dir, i)
     subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-        "-i", audio["path"], "-c:v", "libx264", "-c:a", "aac", "-b:a", "128k",
+        "-i", audio["path"], *_track_inputs(tracks), "-filter_complex", _segment_filter(fade_start, tracks),
+        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-c:a", "aac", "-b:a", "128k",
         "-pix_fmt", "yuv420p", "-preset", "veryfast",
-        "-af", f"afade=t=out:st={fade_start:.2f}:d=0.3",
         "-shortest", str(clip)], check=True, capture_output=True)
+    _cleanup_tracks(tracks)
     for p in word_clips:
         p.unlink(missing_ok=True)
     lst.unlink(missing_ok=True)
@@ -2000,6 +2085,11 @@ async def main():
 
     print("\n[1/4] Generating script (150 turns)...")
     turns, topic_es, topic_en = generate_script()
+    try:
+        import podcast_visuals as _pv
+        _pv.set_episode(topic_es, topic_en, len(turns))
+    except Exception as e:
+        print(f"  visuals context warn: {e}")
 
     video_dir = OUTPUT_DIR / f"podcast_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     video_dir.mkdir(parents=True, exist_ok=True)
@@ -2028,8 +2118,13 @@ async def main():
     thumbnail_path = video_dir / "thumbnail.jpg"
     try:
         from PIL import Image as _Img
-        if first_frame.exists():
-            _Img.open(str(first_frame)).convert("RGB").save(str(thumbnail_path), quality=92)
+        try:
+            import podcast_visuals as _pv
+            _pv.render_thumbnail(str(thumbnail_path), minutes=max(1, round(duration / 60)))
+        except Exception as e2:
+            print(f"  studio thumbnail warn: {e2}")
+            if first_frame.exists():
+                _Img.open(str(first_frame)).convert("RGB").save(str(thumbnail_path), quality=92)
     except Exception as e:
         print(f"  Thumbnail warn: {e}")
 
